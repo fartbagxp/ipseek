@@ -135,6 +135,17 @@ const CLOUD_PROVIDERS: &[&str] = &[
     "baidu",
     "huawei",
     "ionos",
+    // Neoclouds: GPU-first AI clouds (see aas-cidr-ranges data/README.md).
+    "coreweave",
+    "crusoe",
+    "nebius",
+    "voltagepark",
+    "tensorwave",
+    "fluidstack",
+    "nscale",
+    "together",
+    "core42",
+    "humain",
 ];
 
 /// Classify a *canonical* provider token as cloud infrastructure or a service.
@@ -157,6 +168,10 @@ pub struct Layer {
     pub region: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub service: Option<String>,
+    /// AI market segments, primary first (hyperscaler, neocloud,
+    /// frontier-lab, intermediary, big-tech). Empty for unlabelled providers.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub segments: Vec<String>,
     #[serde(skip_serializing_if = "HashMap::is_empty")]
     pub metadata: HashMap<String, String>,
 }
@@ -176,6 +191,21 @@ impl Resolution {
     pub fn primary(&self) -> &Layer {
         &self.layers[0]
     }
+}
+
+/// Split the comma-joined `segments` metadata value out into its own list.
+fn take_segments(mut metadata: HashMap<String, String>) -> (Vec<String>, HashMap<String, String>) {
+    let segments = metadata
+        .remove("segments")
+        .map(|s| {
+            s.split(',')
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default();
+    (segments, metadata)
 }
 
 fn norm(v: Option<String>) -> Option<String> {
@@ -204,10 +234,13 @@ pub fn resolve(matches: Vec<(u8, StoredEntry)>) -> Option<Resolution> {
                 slot.1.prefix = e.prefix.clone();
                 slot.1.region = norm(e.region.clone());
                 slot.1.service = norm(e.service.clone());
-                slot.1.metadata = e.metadata.fields.clone();
+                let (segments, metadata) = take_segments(e.metadata.fields.clone());
+                slot.1.segments = segments;
+                slot.1.metadata = metadata;
             }
             continue;
         }
+        let (segments, metadata) = take_segments(e.metadata.fields);
         by_provider.push((
             len,
             Layer {
@@ -216,7 +249,8 @@ pub fn resolve(matches: Vec<(u8, StoredEntry)>) -> Option<Resolution> {
                 prefix: e.prefix,
                 region: norm(e.region),
                 service: norm(e.service),
-                metadata: e.metadata.fields,
+                segments,
+                metadata,
             },
         ));
     }
@@ -237,6 +271,9 @@ pub fn resolve(matches: Vec<(u8, StoredEntry)>) -> Option<Resolution> {
 fn layer_desc(l: &Layer) -> String {
     let mut extra: Vec<String> = Vec::new();
     extra.push(l.kind.as_str().to_string());
+    if !l.segments.is_empty() {
+        extra.push(l.segments.join("/"));
+    }
     if let Some(r) = &l.region {
         extra.push(r.clone());
     }
@@ -252,4 +289,98 @@ fn build_summary(layers: &[Layer]) -> String {
         .map(layer_desc)
         .collect::<Vec<_>>()
         .join(" on ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::{Metadata, StoredEntry};
+
+    fn entry(prefix: &str, provider: &str, meta: &[(&str, &str)]) -> StoredEntry {
+        StoredEntry {
+            prefix: prefix.to_string(),
+            provider: provider.to_string(),
+            region: None,
+            service: None,
+            metadata: Metadata {
+                fields: meta
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+            },
+        }
+    }
+
+    #[test]
+    fn neocloud_asn_files_classify_as_cloud() {
+        for name in [
+            "asn-coreweave-as33425",
+            "asn-crusoe-as26356",
+            "asn-nebius-as213291",
+            "asn-voltagepark-as46082",
+            "asn-tensorwave-as401319",
+            "asn-fluidstack-as23112",
+            "asn-nscale-as214659",
+            "asn-together-as401506",
+            "asn-core42-as218669",
+            "asn-humain-as197858",
+        ] {
+            assert_eq!(classify(&canonical_provider(name)), Kind::Cloud, "{name}");
+        }
+    }
+
+    #[test]
+    fn ai_crawlers_and_labs_classify_as_service() {
+        for name in [
+            "googlebot",
+            "googlebot-user-triggered-fetchers-google",
+            "anthropic-bots",
+            "asn-anthropic-as399358",
+            "openai-chatgpt-agents",
+            "mistral-mistralai-user",
+            "asn-mistral-as209952",
+            "apple-applebot",
+            "asn-meta-as32934",
+            "asn-groq-as40214",
+        ] {
+            assert_eq!(classify(&canonical_provider(name)), Kind::Service, "{name}");
+        }
+    }
+
+    #[test]
+    fn segments_are_lifted_out_of_metadata_into_summary() {
+        let res = resolve(vec![
+            (
+                22,
+                entry(
+                    "216.73.216.0/22",
+                    "anthropic-bots",
+                    &[("segments", "frontier-lab")],
+                ),
+            ),
+            (14, entry("34.160.0.0/14", "gcp", &[])),
+        ])
+        .unwrap();
+        assert_eq!(res.layers[0].segments, vec!["frontier-lab"]);
+        assert!(!res.layers[0].metadata.contains_key("segments"));
+        assert!(res.layers[1].segments.is_empty());
+        assert_eq!(
+            res.summary,
+            "anthropic-bots (service · frontier-lab) on gcp (cloud)"
+        );
+    }
+
+    #[test]
+    fn multiple_segments_join_with_slash() {
+        let res = resolve(vec![(
+            24,
+            entry(
+                "216.66.16.0/24",
+                "asn-together-as401506",
+                &[("segments", "neocloud,intermediary")],
+            ),
+        )])
+        .unwrap();
+        assert_eq!(res.summary, "together (cloud · neocloud/intermediary)");
+    }
 }
