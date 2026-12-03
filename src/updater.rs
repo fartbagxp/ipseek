@@ -28,6 +28,8 @@ struct Sink<'a> {
     entries: &'a mut Vec<StoredEntry>,
     prefixes: Vec<String>,
     count: usize,
+    /// File-level metadata (e.g. AI market `segments`) merged into every entry.
+    file_meta: HashMap<String, String>,
 }
 
 impl<'a> Sink<'a> {
@@ -36,9 +38,12 @@ impl<'a> Sink<'a> {
         raw_prefix: &str,
         region: Option<String>,
         service: Option<String>,
-        metadata: HashMap<String, String>,
+        mut metadata: HashMap<String, String>,
     ) {
         if let Some(prefix) = normalize_ip_prefix(raw_prefix) {
+            for (k, v) in &self.file_meta {
+                metadata.entry(k.clone()).or_insert_with(|| v.clone());
+            }
             self.entries.push(StoredEntry {
                 prefix: prefix.clone(),
                 provider: self.provider.to_string(),
@@ -58,6 +63,28 @@ impl<'a> Sink<'a> {
 
 fn str_of(v: &Value, key: &str) -> Option<String> {
     v.get(key).and_then(|x| x.as_str()).map(|s| s.to_string())
+}
+
+/// File-level metadata published by aas-cidr-ranges alongside the prefixes:
+/// `segments` (AI market segment, primary first: hyperscaler, neocloud,
+/// frontier-lab, intermediary, big-tech) and an optional `segmentNote`.
+/// Segments are stored comma-joined since metadata values are strings.
+fn file_metadata(val: &Value) -> HashMap<String, String> {
+    let mut meta = HashMap::new();
+    if let Some(arr) = val.get("segments").and_then(|v| v.as_array()) {
+        let segs: Vec<&str> = arr
+            .iter()
+            .filter_map(|x| x.as_str())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !segs.is_empty() {
+            meta.insert("segments".to_string(), segs.join(","));
+        }
+    }
+    if let Some(note) = str_of(val, "segmentNote").filter(|s| !s.is_empty()) {
+        meta.insert("segment_note".to_string(), note);
+    }
+    meta
 }
 
 /// Try every known structured shape against a parsed JSON value.
@@ -431,10 +458,12 @@ pub fn run_update_from_local(data_dir: &str, gov_asn_path: Option<&str>) -> Resu
             entries: &mut stored_entries,
             prefixes: Vec::new(),
             count: 0,
+            file_meta: HashMap::new(),
         };
 
         if name.ends_with(".json") {
             if let Ok(val) = serde_json::from_str::<Value>(&text) {
+                sink.file_meta = file_metadata(&val);
                 parse_json(&val, &mut sink);
                 // Nothing matched a known shape -> sweep for any IP/CIDR strings.
                 if sink.count == 0 {
@@ -491,4 +520,53 @@ pub fn run_update_from_local(data_dir: &str, gov_asn_path: Option<&str>) -> Resu
         source_commit: None,
         files: stored_files,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ingest(name: &str, body: &str) -> Vec<StoredEntry> {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(name), body).unwrap();
+        run_update_from_local(dir.path().to_str().unwrap(), None)
+            .unwrap()
+            .entries
+    }
+
+    #[test]
+    fn segments_from_prefix_feed_are_attached() {
+        let entries = ingest(
+            "anthropic-bots.json",
+            r#"{"creationTime":"2026-10-20","prefixes":[{"ipv4Prefix":"216.73.216.0/22"}],
+                "for":"Anthropic crawlers","segments":["frontier-lab"]}"#,
+        );
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].metadata.fields["segments"], "frontier-lab");
+    }
+
+    #[test]
+    fn segments_from_asn_feed_survive_fallback_parse() {
+        // RIPEstat shape is only picked up by the any-CIDR fallback sweep.
+        let entries = ingest(
+            "asn-together-as401506.json",
+            r#"{"data":{"prefixes":[{"prefix":"216.66.16.0/24"}]},"asn":"AS401506",
+                "segments":["neocloud","intermediary"],
+                "segmentNote":"GPU clusters plus serverless inference of open models"}"#,
+        );
+        assert_eq!(entries.len(), 1);
+        let m = &entries[0].metadata.fields;
+        assert_eq!(m["segments"], "neocloud,intermediary");
+        assert_eq!(
+            m["segment_note"],
+            "GPU clusters plus serverless inference of open models"
+        );
+    }
+
+    #[test]
+    fn files_without_segments_have_no_segment_metadata() {
+        let entries = ingest("github.json", r#"{"hooks":["192.30.252.0/22"]}"#);
+        assert_eq!(entries.len(), 1);
+        assert!(!entries[0].metadata.fields.contains_key("segments"));
+    }
 }

@@ -19,6 +19,7 @@ Most of these companies publish their IP ranges, but each one uses its own forma
 
 - Covers 400,000+ ranges from cloud providers, CDNs, SaaS products, crawlers, and US government and health networks. The full list is below.
 - Returns region, service, and provider-specific metadata where the source publishes it.
+- Labels AI-related providers by market segment: `hyperscaler`, `neocloud`, `frontier-lab`, `intermediary`, or `big-tech`.
 - Runs as a CLI (`ipseek check`) or an HTTP API (`ipseek serve`).
 - Keeps everything in memory. The ranges are stored in one gzip-compressed file (`db.bin`) and searched with longest-prefix match. There's no database server, so it runs comfortably on a small fly.io machine.
 
@@ -39,7 +40,9 @@ Most of these companies publish their IP ranges, but each one uses its own forma
 | **Privacy**             | iCloud Private Relay                                                                                                                                                    |
 | **ISP**                 | Starlink                                                                                                                                                                |
 | **DNS**                 | Public DNS resolvers (Cloudflare, Google, Quad9, and more)                                                                                                              |
-| **AI Crawlers / Bots**  | OpenAI (GPTBot, ChatGPT-User, SearchBot), Bingbot, DuckDuckGo (DuckDuckBot, DuckAssistBot), Perplexity                                                                  |
+| **Neocloud**            | CoreWeave, Crusoe, Nebius, Voltage Park, TensorWave, Fluidstack, Nscale, Together AI, Core42, HUMAIN                                                                    |
+| **AI Labs / Inference** | Anthropic, OpenAI, xAI, Mistral, Meta, Groq, SambaNova                                                                                                                  |
+| **AI Crawlers / Bots**  | OpenAI (GPTBot, ChatGPT-User, SearchBot, ChatGPT agents & connectors), Anthropic, Mistral, Googlebot & Google fetchers, Applebot, Bingbot, DuckDuckGo, Perplexity       |
 | **Other**               | Seqera                                                                                                                                                                  |
 | **Government & Health** | US Federal, State & City Government; Health IT Vendors; Hospital Systems; Health Insurance; Pharmacy Benefit Managers; Academics                                        |
 
@@ -94,7 +97,7 @@ The easiest way to get started is to download IP range files and build the datab
 ./target/release/ipseek update --auto-build
 ```
 
-This downloads 98 provider files from [aas-cidr-ranges](https://github.com/fartbagxp/aas-cidr-ranges) and creates a compressed `db.bin` database (~406k ranges). Additional IP ranges for US government and health organizations are sourced from [gov-domains](https://github.com/fartbagxp/gov-domains) ASN data via `--gov-asn-path`.
+This downloads 135 provider files from [aas-cidr-ranges](https://github.com/fartbagxp/aas-cidr-ranges) and creates a compressed `db.bin` database (~434k ranges). Additional IP ranges for US government and health organizations are sourced from [gov-domains](https://github.com/fartbagxp/gov-domains) ASN data via `--gov-asn-path`.
 
 **Alternative: Manual Workflow**
 
@@ -162,13 +165,26 @@ The server runs on `http://0.0.0.0:8080`
 **GET /favicon.ico**, **GET /favicon.svg** - Site icon
 
 The `data` object carries a backward-compatible **primary** match at the top
-level (`provider`, `prefix`, `region`, `service`, `metadata`, `kind`) plus two
-fields describing the full picture:
+level (`provider`, `prefix`, `region`, `service`, `segments`, `metadata`,
+`kind`) plus two fields describing the full picture:
 
 - `summary` - a one-line human-readable description.
 - `layers` - every provider that claims the IP, ordered service-first
   (overlay) then cloud-last (infrastructure). Each layer has a `kind` of
   either `"service"` or `"cloud"`.
+
+AI-related providers also carry `segments`, primary first, using the labels
+defined in [aas-cidr-ranges](https://github.com/fartbagxp/aas-cidr-ranges/blob/master/data/README.md#ai-market-segments):
+`hyperscaler`, `neocloud`, `frontier-lab`, `intermediary` (inference providers
+and answer engines built on other companies' models), and `big-tech`. A
+company can have several, e.g. Meta is `hyperscaler/frontier-lab`. Neoclouds
+are treated as `cloud` infrastructure; AI labs and their crawlers are
+`service` overlays, usually on a hyperscaler:
+
+```bash
+20.240.160.161 -> mistral-mistralai-user (service · frontier-lab) on azure (cloud · swedencentral)
+166.19.0.1 -> coreweave (cloud · neocloud)
+```
 
 Example requests:
 
